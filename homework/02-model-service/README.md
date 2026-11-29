@@ -162,3 +162,106 @@
 - [gRPC на Python: от файла .proto до работающего сервера](https://grpc.io/docs/languages/python/basics/).
 - [Docker: чем bind mount отличается от тома](https://docs.docker.com/engine/storage/).
 - [Карточка модели SmolVLM-256M-Instruct](https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct).
+
+## Сделал
+
+В starter/service.py дописал /health, /predict и gRPC-метод Predict. Оба обработчика
+передают байты в CaptionInput и вызывают ModelRunner. Если лимит
+пропущен, модель использует 24. Явный ноль даёт ошибку валидации.
+
+В proto/predict.proto описал запрос и ответ по контракту сервиса. В Dockerfile
+добавил установку CPU-зависимостей и генерацию Protobuf при сборке.
+Из образа запускаются два контейнера. Веса подключаются в /models
+только для чтения, журнал пишется в общий том hw2-logs.
+
+## Сборка и проверка из чистого клона
+
+```bash
+cd homework/02-model-service/starter
+bash run_tools.sh python download_model.py
+bash run_tools.sh python -m grpc_tools.protoc -Iproto \
+  --python_out=. --grpc_python_out=. proto/predict.proto
+bash run_tools.sh pytest -q
+docker build -t hw2:model .
+docker volume create hw2-logs
+
+docker run -d --name hw2-http --network hw2-network -p 127.0.0.1:8000:8000 \
+  --mount type=bind,source="$PWD/../assets",target=/models,readonly \
+  --mount type=volume,source=hw2-logs,target=/logs hw2:model http
+docker run -d --name hw2-grpc --network hw2-network -p 127.0.0.1:50051:50051 \
+  --mount type=bind,source="$PWD/../assets",target=/models,readonly \
+  --mount type=volume,source=hw2-logs,target=/logs hw2:model grpc
+
+curl --retry 15 --retry-all-errors --retry-delay 1 -fsS http://127.0.0.1:8000/health
+docker logs hw2-grpc
+bash run_tools.sh python check.py \
+  --http http://hw2-http:8000 --grpc hw2-grpc:50051 --report state/responses.json
+```
+
+Вывод pytest:
+
+```text
+28 passed, 1 warning in 9.46s
+```
+
+Вывод клиента:
+
+```text
+cats-default: In this image we can see two cats on the couch.
+bee-24: In this image there are flowers and plants.
+candy-24: In this image we can see a hand with some objects on it.
+cats-one-token: In
+OK: 4 captions × Python/HTTP/gRPC; 6 shared invalid inputs + invalid HTTP base64
+```
+
+## Проверка весов и журнала
+
+```bash
+docker exec hw2-http python -c \
+  'from pathlib import Path; Path("/models/write-probe").write_text("x")'
+empty_dir=$(mktemp -d)
+docker run --rm --mount type=bind,source="$empty_dir",target=/models,readonly hw2:model http
+rmdir "$empty_dir"
+```
+
+```text
+OSError: [Errno 30] Read-only file system: '/models/write-probe'
+FileNotFoundError: Model files missing in /models
+```
+
+Взял первый gRPC request_id из state/responses.json и проверил, что запись
+видна из HTTP-контейнера до и после его запуска с тем же томом.
+
+```bash
+request_id=$(python3 -c 'import json; print(next(r["request_id"] for r in json.load(open("state/responses.json")) if r["protocol"] == "grpc"))')
+docker exec hw2-http cat /logs/requests.jsonl | grep -F "$request_id"
+docker rm -f hw2-http hw2-grpc
+docker run -d --name hw2-http --network hw2-network -p 127.0.0.1:8000:8000 \
+  --mount type=bind,source="$PWD/../assets",target=/models,readonly \
+  --mount type=volume,source=hw2-logs,target=/logs hw2:model http
+curl --retry 15 --retry-all-errors --retry-delay 1 -fsS http://127.0.0.1:8000/health
+docker exec hw2-http cat /logs/requests.jsonl | grep -F "$request_id"
+docker rm -f hw2-http
+```
+
+До замены:
+
+```json
+{"time": 1795976542.274914, "protocol": "grpc", "max_new_tokens": 24, "caption": "In this image we can see two cats on the couch.", "model_version": "smolvlm-256m-7e3e67edbbed-caption-v1", "request_id": "19d366e6c68e42b7b1e26905077becf8", "image_sha256": "03e3947df1ec190bbcc1f3cf47e56a5b60f9415be1ba072d1837d49380538b5c"}
+```
+
+После замены:
+
+```json
+{"time": 1795976542.274914, "protocol": "grpc", "max_new_tokens": 24, "caption": "In this image we can see two cats on the couch.", "model_version": "smolvlm-256m-7e3e67edbbed-caption-v1", "request_id": "19d366e6c68e42b7b1e26905077becf8", "image_sha256": "03e3947df1ec190bbcc1f3cf47e56a5b60f9415be1ba072d1837d49380538b5c"}
+```
+
+## Свои тесты
+1. PNG 1024 × 1024. Тест ловит ошибку на границе, например если поставить `>=` вместо `>` при проверке размера.
+2. Лимит 50 токенов. Тест ловит приём значения выше 48 и проверяет,
+   что ошибка относится к полю max_new_tokens.
+
+## Использование ИИ
+
+Использовал ИИ при написании тестов и Dockerfile.
+Всё проверил и запустил в локальном WSL. В README приведён вывод этих запусков.
